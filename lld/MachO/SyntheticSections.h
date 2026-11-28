@@ -829,7 +829,20 @@ public:
   std::pair<uint32_t, int32_t> getBinding(const Symbol *sym, int64_t addend,
                                           bool forceOutline = false) const;
 
-  const std::vector<Location> &getLocations() const { return locations; }
+  struct SegmentInfo {
+    SegmentInfo(const OutputSegment *oseg, std::vector<Location> locations)
+        : oseg(oseg), locations(std::move(locations)) {}
+
+    const OutputSegment *oseg;
+    std::vector<Location> locations;
+    // (page index, fixup starts offset)
+    llvm::SmallVector<std::pair<uint16_t, uint16_t>> pageStarts;
+
+    size_t getSize() const;
+    size_t writeTo(uint8_t *buf) const;
+  };
+
+  llvm::ArrayRef<SegmentInfo> getFixupSegments() const { return fixupSegments; }
 
   // Each fixup's "next" field holds the distance to the next fixup on its page
   // in units of this stride, so every fixup must be aligned to it.
@@ -839,22 +852,12 @@ public:
   bool hasNonWeakDefinition() const { return hasNonWeakDef; }
 
 private:
-  // Location::offset initially stores the offset within an InputSection, but
-  // contains output segment offsets after finalizeContents().
+  // Location::offset initially stores the offset within an InputSection;
+  // finalizeContents() converts offsets to output segment offsets and moves
+  // them into fixupSegments.
   std::vector<Location> locations;
   // (target symbol, addend) => import ordinal
   llvm::MapVector<std::pair<const Symbol *, int64_t>, uint32_t> bindings;
-
-  struct SegmentInfo {
-    SegmentInfo(const OutputSegment *oseg) : oseg(oseg) {}
-
-    const OutputSegment *oseg;
-    // (page index, fixup starts offset)
-    llvm::SmallVector<std::pair<uint16_t, uint16_t>> pageStarts;
-
-    size_t getSize() const;
-    size_t writeTo(uint8_t *buf) const;
-  };
   llvm::SmallVector<SegmentInfo, 4> fixupSegments;
 
   size_t symtabSize = 0;
