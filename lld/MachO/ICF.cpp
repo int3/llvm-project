@@ -204,8 +204,8 @@ bool ICF::equalsConstant(const ConcatInputSection *ia,
     // relocations to reference identical `keepUnique` functions that will be
     // distinguished later via thunks - so we need to handle this case
     // explicitly.
-    if ((isecA != isecB) && ((isecA->keepUnique && isCodeSection(isecA)) ||
-                             (isecB->keepUnique && isCodeSection(isecB))))
+    if ((isecA != isecB) && ((isecA->keepUnique && isCodeSection(*isecA)) ||
+                             (isecB->keepUnique && isCodeSection(*isecB))))
       return false;
 
     if (isecA->parent != isecB->parent)
@@ -366,7 +366,7 @@ void ICF::applySafeThunksToRange(size_t begin, size_t end) {
     return;
 
   // Skip anything that is not a code section.
-  if (!isCodeSection(masterIsec))
+  if (!isCodeSection(*masterIsec))
     return;
 
   // If the functions we're dealing with are smaller than the thunk size, then
@@ -520,7 +520,7 @@ void ICF::run() {
     ConcatInputSection *beginIsec = icfInputs[begin];
     for (size_t i = begin + 1; i < end; ++i) {
       // Skip keepUnique inputs when using safe_thunks (already handled above)
-      if (useSafeThunks && isCodeSection(beginIsec) &&
+      if (useSafeThunks && isCodeSection(*beginIsec) &&
           icfInputs[i]->keepUnique) {
         // Assert keepUnique sections are either small or replaced with thunks.
         assert(!icfInputs[i]->live ||
@@ -653,7 +653,7 @@ void macho::foldIdenticalSections(bool onlyCfStrings) {
     bool hasFoldableFlags = (isSelRefsSection(isec) ||
                              sectionType(isec->getFlags()) == MachO::S_REGULAR);
 
-    bool isCodeSec = isCodeSection(isec);
+    bool isCodeSec = isCodeSection(*isec);
 
     // Determine whether keepUnique forbids folding this section.
     //   - __cfstring / __objc_classrefs / __objc_selrefs always fold
