@@ -1674,6 +1674,10 @@ void SymtabSection::finalizeContents() {
               localSymbolsHandler(sym);
 
   emitStabs();
+  if (!isUInt<32>(stringTableSection.getRawSize()))
+    error("string table size " + Twine(stringTableSection.getRawSize()) +
+          " exceeds 4 GiB");
+
   uint32_t symtabIndex = stabs.size();
   for (const SymtabEntry &entry :
        concat<SymtabEntry>(localSymbols, externalSymbols, undefinedSymbols)) {
