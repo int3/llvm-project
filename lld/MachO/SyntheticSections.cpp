@@ -1674,10 +1674,6 @@ void SymtabSection::finalizeContents() {
               localSymbolsHandler(sym);
 
   emitStabs();
-  if (!isUInt<32>(stringTableSection.getRawSize()))
-    error("string table size " + Twine(stringTableSection.getRawSize()) +
-          " exceeds 4 GiB");
-
   uint32_t symtabIndex = stabs.size();
   for (const SymtabEntry &entry :
        concat<SymtabEntry>(localSymbols, externalSymbols, undefinedSymbols)) {
@@ -1860,6 +1856,11 @@ uint32_t StringTableSection::addString(StringRef str) {
   strings.push_back(str);
   size += str.size() + 1; // account for null terminator
   return strx;
+}
+
+void StringTableSection::finalize() {
+  if (!isUInt<32>(size))
+    error("string table size " + Twine(size) + " exceeds 4 GiB");
 }
 
 void StringTableSection::writeTo(uint8_t *buf) const {
