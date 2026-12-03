@@ -2947,9 +2947,16 @@ void ChainedFixupsSection::finalizeContents() {
     importFormat = DYLD_CHAINED_IMPORT;
 
   const uint64_t pageSize = target->getPageSize();
-  for (Location &loc : locations) {
+  const uint32_t stride = chainStride();
+  const uint64_t wordSize = target->wordSize;
+  // outputSegments is already sorted by ascending address, with seg->index
+  // matching each segment's position, so bucketing by index avoids chasing
+  // isec->parent->parent inside the sort comparator and in buildFixupChains().
+  SmallVector<std::vector<Location>, 8> segBuckets(outputSegments.size());
+  for (const Location &loc : locations) {
+    const OutputSection *osec = loc.isec->parent;
     uint64_t offset =
-        loc.isec->parent->getSegmentOffset() + loc.isec->getOffset(loc.offset);
+        osec->getSegmentOffset() + loc.isec->getOffset(loc.offset);
     auto report = [&](const Twine &problem) {
       std::string msg =
           (loc.isec->getLocation(loc.offset) + ": " + problem +
@@ -2961,40 +2968,34 @@ void ChainedFixupsSection::finalizeContents() {
         msg += "\n>>> defined at " + src;
       error(msg);
     };
-    if (offset % pageSize + target->wordSize > pageSize)
+    if (offset % pageSize + wordSize > pageSize)
       report("fixup straddles page boundary");
-    if (offset % chainStride() != 0)
-      report("fixup is not " + Twine(chainStride()) + "-byte aligned");
-    loc.offset = offset;
+    if (offset % stride != 0)
+      report("fixup is not " + Twine(stride) + "-byte aligned");
+    segBuckets[osec->parent->index].emplace_back(loc.isec, offset);
   }
+  std::vector<Location>().swap(locations);
 
-  llvm::sort(locations, [](const Location &a, const Location &b) {
-    const OutputSegment *segA = a.isec->parent->parent;
-    const OutputSegment *segB = b.isec->parent->parent;
-    if (segA == segB)
+  for (size_t segIdx = 0; segIdx < outputSegments.size(); ++segIdx) {
+    std::vector<Location> &bucket = segBuckets[segIdx];
+    if (bucket.empty())
+      continue;
+    llvm::parallelSort(bucket, [](const Location &a, const Location &b) {
       return a.offset < b.offset;
-    return segA->addr < segB->addr;
-  });
-
-  auto sameSegment = [](const Location &a, const Location &b) {
-    return a.isec->parent->parent == b.isec->parent->parent;
-  };
-
-  for (size_t i = 0, count = locations.size(); i < count;) {
-    const Location &firstLoc = locations[i];
-    fixupSegments.emplace_back(firstLoc.isec->parent->parent);
-    while (i < count && sameSegment(locations[i], firstLoc)) {
-      uint64_t pageIdx = locations[i].offset / pageSize;
+    });
+    SegmentInfo &seg =
+        fixupSegments.emplace_back(outputSegments[segIdx], std::move(bucket));
+    const std::vector<Location> &segLocs = seg.locations;
+    for (size_t i = 0, count = segLocs.size(); i < count;) {
+      uint64_t pageIdx = segLocs[i].offset / pageSize;
       if (pageIdx >= UINT16_MAX) {
-        fatal("page index in " + locations[i].isec->getSegName() + "," +
-              locations[i].isec->getName() + " too large for chained fixups" +
+        fatal("page index in " + segLocs[i].isec->getSegName() + "," +
+              segLocs[i].isec->getName() + " too large for chained fixups" +
               (canDisableChainedFixups() ? "; use -no_fixup_chains" : ""));
       }
-      fixupSegments.back().pageStarts.emplace_back(
-          pageIdx, locations[i].offset % pageSize);
+      seg.pageStarts.emplace_back(pageIdx, segLocs[i].offset % pageSize);
       ++i;
-      while (i < count && sameSegment(locations[i], firstLoc) &&
-             locations[i].offset / pageSize == pageIdx)
+      while (i < count && segLocs[i].offset / pageSize == pageIdx)
         ++i;
     }
   }

@@ -1373,45 +1373,49 @@ void Writer::buildFixupChains() {
   if (!config->emitChainedFixups)
     return;
 
-  const std::vector<Location> &loc = in.chainedFixups->getLocations();
-  if (loc.empty())
+  ArrayRef<ChainedFixupsSection::SegmentInfo> fixupSegments =
+      in.chainedFixups->getFixupSegments();
+  if (fixupSegments.empty())
     return;
 
   TimeTraceScope timeScope("Build fixup chains");
 
   const uint64_t pageSize = target->getPageSize();
+  const uint32_t stride = ChainedFixupsSection::chainStride();
+  const uint64_t wordSize = target->wordSize;
 
-  for (size_t i = 0, count = loc.size(); i < count;) {
-    const OutputSegment *oseg = loc[i].isec->parent->parent;
-    uint8_t *buf = buffer->getBufferStart() + oseg->fileOff;
-    uint64_t pageIdx = loc[i].offset / pageSize;
-    ++i;
-
-    while (i < count && loc[i].isec->parent->parent == oseg &&
-           (loc[i].offset / pageSize) == pageIdx) {
-      uint64_t offset = loc[i].offset - loc[i - 1].offset;
-      if (offset < target->wordSize) {
-        error(loc[i].isec->getSegName() + "," + loc[i].isec->getName() +
-              ", offset " +
-              Twine(loc[i].offset - loc[i].isec->parent->getSegmentOffset()) +
-              ": fixups overlap");
-        return;
-      }
-
-      // The "next" field is in the same location for bind and rebase entries.
-      uint8_t *prev = buf + loc[i - 1].offset;
-      if (config->arch() == AK_arm64e) {
-        auto *entry =
-            reinterpret_cast<dyld_chained_ptr_arm64e_auth_bind *>(prev);
-        entry->next = offset / ChainedFixupsSection::chainStride();
-      } else {
-        // These fixups may be only 4-byte aligned.
-        dyld_chained_ptr_64_bind entry;
-        memcpy(&entry, prev, sizeof(entry));
-        entry.next = offset / ChainedFixupsSection::chainStride();
-        memcpy(prev, &entry, sizeof(entry));
-      }
+  for (const ChainedFixupsSection::SegmentInfo &seg : fixupSegments) {
+    uint8_t *buf = buffer->getBufferStart() + seg.oseg->fileOff;
+    const std::vector<Location> &loc = seg.locations;
+    for (size_t i = 0, count = loc.size(); i < count;) {
+      uint64_t pageIdx = loc[i].offset / pageSize;
       ++i;
+
+      while (i < count && (loc[i].offset / pageSize) == pageIdx) {
+        uint64_t offset = loc[i].offset - loc[i - 1].offset;
+        if (offset < wordSize) {
+          error(loc[i].isec->getSegName() + "," + loc[i].isec->getName() +
+                ", offset " +
+                Twine(loc[i].offset - loc[i].isec->parent->getSegmentOffset()) +
+                ": fixups overlap");
+          return;
+        }
+
+        // The "next" field is in the same location for bind and rebase entries.
+        uint8_t *prev = buf + loc[i - 1].offset;
+        if (config->arch() == AK_arm64e) {
+          auto *entry =
+              reinterpret_cast<dyld_chained_ptr_arm64e_auth_bind *>(prev);
+          entry->next = offset / stride;
+        } else {
+          // These fixups may be only 4-byte aligned.
+          dyld_chained_ptr_64_bind entry;
+          memcpy(&entry, prev, sizeof(entry));
+          entry.next = offset / stride;
+          memcpy(prev, &entry, sizeof(entry));
+        }
+        ++i;
+      }
     }
   }
 }
