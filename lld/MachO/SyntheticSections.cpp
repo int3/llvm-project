@@ -1886,6 +1886,11 @@ uint32_t StringTableSection::addString(StringRef str) {
   return strx;
 }
 
+void StringTableSection::finalize() {
+  if (!isUInt<32>(size))
+    error("string table size " + Twine(size) + " exceeds 4 GiB");
+}
+
 void StringTableSection::writeTo(uint8_t *buf) const {
   uint32_t off = 0;
   for (StringRef str : strings) {
