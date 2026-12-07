@@ -178,9 +178,16 @@ public:
   template <class LP> void parse();
   template <class LP> void parsePrepare();
   template <class LP> void parseFinish();
-  template <class LP> bool parseSymbolsFinish();
+  template <class LP> void finishParse();
+  template <class LP> bool finishParseSerial();
   template <class LP> void finishParseParallel();
   template <class LP> void scan(std::vector<NameEntry *> &hits);
+  void foldSymbolEvents(uint32_t batch, uint32_t fileIdx);
+  size_t firstDefinedEvent() const { return nonSectionSymbols.size(); }
+  void registerSymbolsWithSections(
+      const llvm::DenseSet<InputSection *> &holdBack,
+      llvm::function_ref<void(size_t, Defined *)> heldBack);
+  void clearSymbolEvents();
   template <class LP>
   void parseLinkerOptions(llvm::SmallVectorImpl<StringRef> &LinkerOptions);
   void parseDeferredRelocations();
@@ -210,7 +217,7 @@ private:
   void parseSymbolsPrepare(ArrayRef<typename LP::section> sectionHeaders,
                            ArrayRef<typename LP::nlist> nList,
                            const char *strtab, bool subsectionsViaSymbols);
-  template <class LP> void parseSymbols(ArrayRef<typename LP::nlist> nList);
+  void parseSymbols();
 
   // Filled in by parsePrepare(), consumed by parseFinish(). The symbols that
   // go through the symbol table are recorded with their name already hashed,
@@ -221,21 +228,34 @@ private:
   struct PendingSymbol {
     llvm::CachedHashStringRef name;
     uint32_t symIndex;
+    uint64_t n_value;
+    uint16_t n_desc;
+    uint8_t n_type;
   };
-  std::vector<PendingSymbol> undefineds;
+  struct PendingUndef {
+    llvm::CachedHashStringRef name;
+    uint32_t symIndex : 31;
+    uint32_t isWeakRef : 1;
+  };
+  std::vector<PendingUndef> undefineds;
   std::vector<PendingSymbol> nonSectionSymbols;
   // An external section symbol, and the subsection it was found to be in.
   struct PendingDefined {
     llvm::CachedHashStringRef name;
     uint32_t symIndex;
+    uint16_t n_desc;
+    uint8_t n_type;
     InputSection *isec;
     uint64_t value;
     uint64_t size;
   };
   std::vector<PendingDefined> pendingDefineds;
+  Symbol *createExternalDefined(const PendingDefined &sym);
+  Symbol *foldExternalDefined(uint64_t key, const PendingDefined &sym);
   template <class NList>
-  Symbol *parseNonSectionSymbol(const NList &sym,
-                                llvm::CachedHashStringRef name);
+  Symbol *createLocalNonSectionSymbol(const NList &sym, const char *strtab);
+  Symbol *parseNonSectionSymbol(const PendingSymbol &sym);
+  Symbol *foldNonSectionSymbol(uint64_t key, const PendingSymbol &sym);
   template <class SectionHeader>
   void parseRelocations(ArrayRef<SectionHeader> sectionHeaders,
                         const SectionHeader &, Section &);
@@ -277,6 +297,8 @@ public:
   // symbol table, in input order.
   void scan();
   void registerExports();
+  void foldExports(uint32_t batch, uint32_t fileIdx);
+  void clearExports();
   bool isReferenced() const { return numReferencedSymbols > 0; }
   bool isExplicitlyLinked() const;
   void setExplicitlyLinked() { explicitlyLinked = true; }

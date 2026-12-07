@@ -120,6 +120,9 @@ public:
           bool interposable = false, bool cold = false);
 
   bool isWeakDef() const override { return weakDef; }
+
+  void registerWithIsec();
+  static bool deferIsecRegistration;
   bool isExternalWeakDef() const {
     return isWeakDef() && isExternal() && !privateExtern;
   }

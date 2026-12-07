@@ -16,48 +16,132 @@
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/Support/Parallel.h"
+#include "llvm/Support/TimeProfiler.h"
 
 using namespace llvm;
 using namespace lld;
 using namespace lld::macho;
 
+namespace {
+// During a parallel batch (before scanRelocations), Symbol's output-index
+// fields are unused and initialized to UINT32_MAX. We pack ~winnerKey into
+// (gotIndex, lazyBindOffset) and ~firstKey into (stubsHelperIndex, stubsIndex),
+// so pre-existing symbols naturally decode to key 0 without any extra storage.
+inline uint64_t getWinnerKey(const Symbol *s) {
+  return ~((uint64_t(s->gotIndex) << 32) | s->lazyBindOffset);
+}
+inline void setWinnerKey(Symbol *s, uint64_t key) {
+  uint64_t raw = ~key;
+  s->gotIndex = static_cast<uint32_t>(raw >> 32);
+  s->lazyBindOffset = static_cast<uint32_t>(raw);
+}
+inline uint64_t getFirstKey(const Symbol *s) {
+  return ~((uint64_t(s->stubsHelperIndex) << 32) | s->stubsIndex);
+}
+inline void setFirstKey(Symbol *s, uint64_t key) {
+  uint64_t raw = ~key;
+  s->stubsHelperIndex = static_cast<uint32_t>(raw >> 32);
+  s->stubsIndex = static_cast<uint32_t>(raw);
+}
+inline void resetScratchKeys(Symbol *s) {
+  s->gotIndex = UINT32_MAX;
+  s->lazyBindOffset = UINT32_MAX;
+  s->stubsHelperIndex = UINT32_MAX;
+  s->stubsIndex = UINT32_MAX;
+}
+
+template <typename T, typename... ArgT>
+T *replaceFoldSymbol(Symbol *s, uint64_t firstKey, uint64_t winKey,
+                     ArgT &&...args) {
+  T *sym = replaceSymbol<T>(s, std::forward<ArgT>(args)...);
+  setFirstKey(sym, firstKey);
+  setWinnerKey(sym, winKey);
+  return sym;
+}
+
+int dylibRank(bool isWeakDef, bool isDynamicLookup) {
+  if (isDynamicLookup)
+    return 0;
+  return isWeakDef ? 1 : 2;
+}
+} // namespace
+
 Symbol *SymbolTable::find(CachedHashStringRef cachedName) {
-  auto it = symMap.find(cachedName);
-  if (it == symMap.end())
-    return nullptr;
-  return symVector[it->second];
+  const Shard &shard = shardFor(cachedName);
+  auto it = shard.map.find(cachedName);
+  return it == shard.map.end() ? nullptr : it->second;
 }
 
 std::pair<Symbol *, bool> SymbolTable::insert(CachedHashStringRef name,
                                               const InputFile *file) {
-  auto p = symMap.insert({name, (int)symVector.size()});
+  Shard &shard = shardFor(name);
+  auto p = shard.map.insert({name, nullptr});
 
   Symbol *sym;
   if (!p.second) {
     // Name already present in the symbol table.
-    sym = symVector[p.first->second];
+    sym = p.first->second;
   } else {
     // Name is a new symbol.
     sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
     symVector.push_back(sym);
+    p.first->second = sym;
   }
 
   sym->isUsedInRegularObj |= !file || isa<ObjFile>(file);
   return {sym, p.second};
 }
 
-namespace {
-struct DuplicateSymbolDiag {
-  const InputFile *file1;
-  const InputSection *isec1;
-  uint64_t value1;
-  const InputFile *file2;
-  const InputSection *isec2;
-  uint64_t value2;
-  const Symbol *sym;
-};
-SmallVector<DuplicateSymbolDiag> dupSymDiags;
-} // namespace
+void SymbolTable::beginParallelFold() { Defined::deferIsecRegistration = true; }
+
+void SymbolTable::finishParallelFold() {
+  Defined::deferIsecRegistration = false;
+}
+
+void SymbolTable::endBatch() {
+  TimeTraceScope timeScope("Merge batch symbols");
+  std::array<size_t, numShards + 1> offsets;
+  offsets[0] = 0;
+  for (size_t s = 0; s < numShards; ++s)
+    offsets[s + 1] = offsets[s] + shards[s].pending.size();
+  size_t totalAdded = offsets[numShards];
+
+  std::vector<std::pair<EventKey, Symbol *>> added(totalAdded);
+  parallelFor(0, numShards, [&](size_t s) {
+    Shard &shard = shards[s];
+    size_t dst = offsets[s];
+    for (Symbol *sym : shard.pending) {
+      added[dst++] = {getFirstKey(sym), sym};
+      resetScratchKeys(sym);
+    }
+    shard.pending.clear();
+    for (Symbol *sym : shard.touched)
+      resetScratchKeys(sym);
+    shard.touched.clear();
+  });
+  parallelSort(added, llvm::less_first());
+
+  size_t oldSize = symVector.size();
+  symVector.resize(oldSize + totalAdded);
+  parallelFor(0, totalAdded,
+              [&](size_t i) { symVector[oldSize + i] = added[i].second; });
+  ++batch;
+}
+
+std::vector<SymbolTable::Transplant> SymbolTable::takeTransplants() {
+  std::vector<Transplant> transplants;
+  for (Shard &shard : shards) {
+    transplants.insert(transplants.end(), shard.transplants.begin(),
+                       shard.transplants.end());
+    shard.transplants.clear();
+  }
+  if (transplants.size() > 1)
+    parallelSort(transplants, [](const Transplant &a, const Transplant &b) {
+      return a.key < b.key;
+    });
+  return transplants;
+}
 
 // Move local symbols at \p fromOff in \p fromIsec into \p toIsec, unless that
 // symbol is \p skip, in which case we just remove it.
@@ -81,20 +165,306 @@ static void transplantSymbolsAtOffset(InputSection *fromIsec,
     if (d->value != fromOff || d->isExternal())
       return false;
 
-    // This repeated insertion will be quadratic unless insertIt is the end
-    // iterator. However, that is typically the case for files that have
-    // .subsections_via_symbols set.
     insertIt = toIsec->symbols.insert(insertIt, d);
     d->originalIsec = toIsec;
     d->value = toOff;
-    // We don't want to have more than one unwindEntry at a given address, so
-    // drop the redundant ones. We can safely drop the unwindEntries of the
-    // symbols in fromIsec since we will be adding another unwindEntry as we
-    // finish parsing toIsec's file. (We can assume that toIsec has its own
-    // unwindEntry because of the ODR.)
     d->originalUnwindEntry = nullptr;
     return true;
   });
+}
+
+void SymbolTable::recordTransplant(Shard &shard, EventKey key,
+                                   InputSection *fromIsec, Symbol *targetSym,
+                                   Defined *skip, uint64_t fromOff) {
+  utils::atomicRef(cast<ConcatInputSection>(fromIsec)->wasCoalesced)
+      .store(true, std::memory_order_relaxed);
+  if (llvm::any_of(fromIsec->symbols, [&](Defined *d) {
+        return d == skip || (!d->isExternal() && d->value == fromOff);
+      }))
+    shard.transplants.push_back({key, fromIsec, targetSym, skip, fromOff});
+}
+
+void SymbolTable::applyTransplant(const Transplant &t) {
+  auto *winner = dyn_cast<Defined>(t.targetSym);
+  if (winner && winner->isec())
+    transplantSymbolsAtOffset(t.fromIsec, winner->isec(), t.skip, t.fromOff,
+                              winner->value);
+  else if (t.skip)
+    llvm::erase_if(t.fromIsec->symbols,
+                   [&](Defined *d) { return d == t.skip; });
+}
+
+Symbol *SymbolTable::addDefinedFold(
+    EventKey key, CachedHashStringRef hashedName, InputFile *file,
+    InputSection *isec, uint64_t value, uint64_t size, bool isWeakDef,
+    bool isPrivateExtern, bool isReferencedDynamically, bool noDeadStrip,
+    bool isWeakDefCanBeHidden, bool isCold) {
+  StringRef name = hashedName.val();
+  Shard &shard = shardFor(hashedName);
+  bool interposable = ((config->namespaceKind == NamespaceKind::flat &&
+                        config->outputType != MachO::MH_EXECUTE) ||
+                       config->interposable) &&
+                      !isPrivateExtern;
+
+  LockGuard guard(shard.lock);
+  auto [it, wasInserted] = shard.map.try_emplace(hashedName, nullptr);
+  if (wasInserted) {
+    auto *s = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
+    it->second = s;
+    shard.pending.push_back(s);
+    Defined *defined =
+        new (s) Defined(name, file, isec, value, size, isWeakDef,
+                        /*isExternal=*/true, isPrivateExtern,
+                        /*includeInSymtab=*/true, isReferencedDynamically,
+                        noDeadStrip, /*canOverrideWeakDef=*/false,
+                        isWeakDefCanBeHidden, interposable, isCold);
+    defined->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+    setFirstKey(defined, key);
+    setWinnerKey(defined, key);
+    return defined;
+  }
+
+  Symbol *s = it->second;
+  s->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+  EventKey firstKey = getFirstKey(s);
+  if (firstKey != 0 && key < firstKey) {
+    firstKey = key;
+    setFirstKey(s, firstKey);
+  }
+  EventKey winKey = getWinnerKey(s);
+  auto markTouchedIfPreExisting = [&]() {
+    if (firstKey == 0 && winKey == 0)
+      shard.touched.push_back(s);
+  };
+
+  bool overridesWeakDef = false;
+  if (auto *defined = dyn_cast<Defined>(s)) {
+    if (isWeakDef) {
+      if (defined->isWeakDef()) {
+        bool mergedPriv = defined->privateExtern & isPrivateExtern;
+        bool mergedAutohide =
+            defined->weakDefCanBeHidden & isWeakDefCanBeHidden;
+        bool mergedRefDyn =
+            defined->referencedDynamically | isReferencedDynamically;
+        bool mergedNoDead = defined->noDeadStrip | noDeadStrip;
+        bool mergedCold = defined->cold | isCold;
+        if (key < winKey) {
+          if (auto *oldConcat =
+                  dyn_cast_or_null<ConcatInputSection>(defined->originalIsec))
+            recordTransplant(shard, winKey, oldConcat, s, /*skip=*/nullptr,
+                             defined->value);
+          markTouchedIfPreExisting();
+          return replaceFoldSymbol<Defined>(
+              s, firstKey, key, name, file, isec, value, size,
+              /*isWeakDef=*/true, /*isExternal=*/true, mergedPriv,
+              /*includeInSymtab=*/true, mergedRefDyn, mergedNoDead,
+              /*canOverrideWeakDef=*/false, mergedAutohide, interposable,
+              mergedCold);
+        }
+        defined->privateExtern = mergedPriv;
+        defined->weakDefCanBeHidden = mergedAutohide;
+        defined->referencedDynamically = mergedRefDyn;
+        defined->noDeadStrip = mergedNoDead;
+        defined->cold = mergedCold;
+      }
+      if (auto *concatIsec = dyn_cast_or_null<ConcatInputSection>(isec))
+        recordTransplant(shard, key, concatIsec, s, /*skip=*/nullptr, value);
+      return defined;
+    }
+
+    if (defined->isWeakDef()) {
+      bool fromPriorBatch = (firstKey == 0 && winKey == 0);
+      if (auto *oldConcat =
+              dyn_cast_or_null<ConcatInputSection>(defined->originalIsec))
+        recordTransplant(shard, key, oldConcat, s,
+                         fromPriorBatch ? defined : nullptr, defined->value);
+      markTouchedIfPreExisting();
+      return replaceFoldSymbol<Defined>(
+          s, firstKey, key, name, file, isec, value, size, /*isWeakDef=*/false,
+          /*isExternal=*/true, isPrivateExtern, /*includeInSymtab=*/true,
+          isReferencedDynamically, noDeadStrip, overridesWeakDef,
+          isWeakDefCanBeHidden, interposable, isCold);
+    }
+
+    // Duplicate strong symbol.
+    if (key < winKey) {
+      shard.dupSymDiags.push_back({winKey, file, isec, value,
+                                   defined->getFile(), defined->originalIsec,
+                                   defined->value, s});
+      return defined;
+    }
+    shard.dupSymDiags.push_back({key, defined->getFile(), defined->originalIsec,
+                                 defined->value, file, isec, value, s});
+    markTouchedIfPreExisting();
+    return replaceFoldSymbol<Defined>(
+        s, firstKey, key, name, file, isec, value, size, /*isWeakDef=*/false,
+        /*isExternal=*/true, isPrivateExtern, /*includeInSymtab=*/true,
+        isReferencedDynamically, noDeadStrip, overridesWeakDef,
+        isWeakDefCanBeHidden, interposable, isCold);
+  } else if (auto *dysym = dyn_cast<DylibSymbol>(s)) {
+    overridesWeakDef = !isWeakDef && dysym->isWeakDef();
+    dysym->unreference();
+  } else if (auto *undef = dyn_cast<Undefined>(s)) {
+    if (undef->wasBitcodeSymbol) {
+      auto objFile = dyn_cast<ObjFile>(file);
+      if (!objFile) {
+        assert(isa<BitcodeFile>(file) && "Bitcode file is expected.");
+        error("The pending prevailing symbol(" + name.str() +
+              ") in the bitcode file(" + toString(undef->getFile()) +
+              ") is overridden by a non-native object (from bitcode): " +
+              toString(file));
+      } else if (!objFile->builtFromBitcode) {
+        warn("The pending prevailing symbol(" + name.str() +
+             ") in the bitcode file(" + toString(undef->getFile()) +
+             ") is overridden by a post-processed native object (from native "
+             "archive): " +
+             toString(file));
+      } else {
+        file = undef->getFile();
+      }
+    }
+  }
+
+  markTouchedIfPreExisting();
+  return replaceFoldSymbol<Defined>(
+      s, firstKey, key, name, file, isec, value, size, isWeakDef,
+      /*isExternal=*/true, isPrivateExtern, /*includeInSymtab=*/true,
+      isReferencedDynamically, noDeadStrip, overridesWeakDef,
+      isWeakDefCanBeHidden, interposable, isCold);
+}
+
+Symbol *SymbolTable::addUndefinedFold(EventKey key, CachedHashStringRef name,
+                                      InputFile *file, bool isWeakRef) {
+  RefState refState = isWeakRef ? RefState::Weak : RefState::Strong;
+  Shard &shard = shardFor(name);
+  LockGuard guard(shard.lock);
+  auto [it, wasInserted] = shard.map.try_emplace(name, nullptr);
+  if (wasInserted) {
+    auto *s = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
+    it->second = s;
+    shard.pending.push_back(s);
+    auto *undef =
+        new (s) Undefined(name.val(), file, refState, /*wasBitcodeSymbol=*/false);
+    undef->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+    setFirstKey(undef, key);
+    setWinnerKey(undef, key);
+    return undef;
+  }
+
+  Symbol *s = it->second;
+  s->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+  EventKey firstKey = getFirstKey(s);
+  if (firstKey != 0 && key < firstKey) {
+    firstKey = key;
+    setFirstKey(s, firstKey);
+  }
+  if (auto *dynsym = dyn_cast<DylibSymbol>(s)) {
+    dynsym->reference(refState);
+  } else if (auto *undef = dyn_cast<Undefined>(s)) {
+    RefState merged = std::max(undef->refState, refState);
+    EventKey winKey = getWinnerKey(s);
+    if (key < winKey) {
+      if (firstKey == 0 && winKey == 0)
+        shard.touched.push_back(s);
+      replaceFoldSymbol<Undefined>(s, firstKey, key, name.val(), file, merged,
+                                   undef->wasBitcodeSymbol);
+    } else {
+      undef->refState = merged;
+    }
+  }
+  return s;
+}
+
+Symbol *SymbolTable::addCommonFold(EventKey key, CachedHashStringRef name,
+                                   InputFile *file, uint64_t size,
+                                   uint32_t align, bool isPrivateExtern) {
+  Shard &shard = shardFor(name);
+  LockGuard guard(shard.lock);
+  auto [it, wasInserted] = shard.map.try_emplace(name, nullptr);
+  if (wasInserted) {
+    auto *s = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
+    it->second = s;
+    shard.pending.push_back(s);
+    auto *common =
+        new (s) CommonSymbol(name.val(), file, size, align, isPrivateExtern);
+    common->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+    setFirstKey(common, key);
+    setWinnerKey(common, key);
+    return common;
+  }
+
+  Symbol *s = it->second;
+  s->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+  EventKey firstKey = getFirstKey(s);
+  if (firstKey != 0 && key < firstKey) {
+    firstKey = key;
+    setFirstKey(s, firstKey);
+  }
+  if (isa<Defined>(s))
+    return s;
+  EventKey winKey = getWinnerKey(s);
+  if (auto *common = dyn_cast<CommonSymbol>(s)) {
+    if (size < common->size || (size == common->size && key < winKey))
+      return s;
+  } else if (auto *dysym = dyn_cast<DylibSymbol>(s)) {
+    dysym->unreference();
+  }
+  if (firstKey == 0 && winKey == 0)
+    shard.touched.push_back(s);
+  replaceFoldSymbol<CommonSymbol>(s, firstKey, key, name.val(), file, size,
+                                  align, isPrivateExtern);
+  return s;
+}
+
+Symbol *SymbolTable::addDylibFold(EventKey key, CachedHashStringRef name,
+                                  DylibFile *file, bool isWeakDef, bool isTlv) {
+  Shard &shard = shardFor(name);
+  LockGuard guard(shard.lock);
+  auto [it, wasInserted] = shard.map.try_emplace(name, nullptr);
+  if (wasInserted) {
+    auto *s = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
+    it->second = s;
+    shard.pending.push_back(s);
+    auto *dysym = new (s) DylibSymbol(file, name.val(), isWeakDef,
+                                      RefState::Unreferenced, isTlv);
+    dysym->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+    setFirstKey(dysym, key);
+    setWinnerKey(dysym, key);
+    return dysym;
+  }
+
+  Symbol *s = it->second;
+  s->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+  EventKey firstKey = getFirstKey(s);
+  if (firstKey != 0 && key < firstKey) {
+    firstKey = key;
+    setFirstKey(s, firstKey);
+  }
+  if (auto *defined = dyn_cast<Defined>(s)) {
+    if (isWeakDef && !defined->isWeakDef())
+      defined->overridesWeakDef = true;
+    return s;
+  }
+  if (isa<CommonSymbol>(s))
+    return s;
+
+  EventKey winKey = getWinnerKey(s);
+  RefState refState = RefState::Unreferenced;
+  if (auto *undef = dyn_cast<Undefined>(s)) {
+    refState = undef->refState;
+  } else if (auto *dysym = dyn_cast<DylibSymbol>(s)) {
+    int inRank = dylibRank(isWeakDef, file == nullptr);
+    int curRank = dylibRank(dysym->isWeakDef(), dysym->isDynamicLookup());
+    if (inRank < curRank || (inRank == curRank && key > winKey))
+      return s;
+    refState = dysym->getRefState();
+    dysym->unreference();
+  }
+  if (firstKey == 0 && winKey == 0)
+    shard.touched.push_back(s);
+  replaceFoldSymbol<DylibSymbol>(s, firstKey, key, file, name.val(), isWeakDef,
+                                 refState, isTlv);
+  return s;
 }
 
 Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
@@ -104,6 +474,7 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
                                  bool isReferencedDynamically, bool noDeadStrip,
                                  bool isWeakDefCanBeHidden, bool isCold) {
   StringRef name = hashedName.val();
+  Shard &shard = shardFor(hashedName);
   bool overridesWeakDef = false;
   auto [s, wasInserted] = insert(hashedName, file);
 
@@ -112,23 +483,15 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
   if (!wasInserted) {
     if (auto *defined = dyn_cast<Defined>(s)) {
       if (isWeakDef) {
-        // See further comment in createDefined() in InputFiles.cpp
         if (defined->isWeakDef()) {
           defined->privateExtern &= isPrivateExtern;
           defined->weakDefCanBeHidden &= isWeakDefCanBeHidden;
           defined->referencedDynamically |= isReferencedDynamically;
           defined->noDeadStrip |= noDeadStrip;
-          // If either weak definition is cold, the merged symbol is cold.
-          // This matches the behavior of both ld-prime and ld64.
           defined->cold |= isCold;
         }
         if (auto concatIsec = dyn_cast_or_null<ConcatInputSection>(isec)) {
           concatIsec->wasCoalesced = true;
-          // Any local symbols that alias the coalesced symbol should be moved
-          // into the prevailing section. Note that we have sorted the symbols
-          // in ObjFile::parseSymbols() such that extern weak symbols appear
-          // last, so we don't need to worry about subsequent symbols being
-          // added to an already-coalesced section.
           if (defined->isec())
             transplantSymbolsAtOffset(concatIsec, defined->isec(),
                                       /*skip=*/nullptr, value, defined->value);
@@ -145,8 +508,9 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
                                       value);
         }
       } else {
-        dupSymDiags.push_back({defined->getFile(), defined->originalIsec,
-                               defined->value, file, isec, value, defined});
+        shard.dupSymDiags.push_back({nextDriverKey(), defined->getFile(),
+                                     defined->originalIsec, defined->value,
+                                     file, isec, value, defined});
       }
 
     } else if (auto *dysym = dyn_cast<DylibSymbol>(s)) {
@@ -156,17 +520,6 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
       if (undef->wasBitcodeSymbol) {
         auto objFile = dyn_cast<ObjFile>(file);
         if (!objFile) {
-          // The file must be a native object file, as opposed to potentially
-          // being another bitcode file. A situation arises when some symbols
-          // are defined thru `module asm` and thus they are not present in the
-          // bitcode's symbol table. Consider bitcode modules `A`, `B`, and `C`.
-          // LTO compiles only `A` and `C`, since there's no explicit symbol
-          // reference to `B` other than a symbol from `A` via `module asm`.
-          // After LTO is finished, the missing symbol now appears in the
-          // resulting object file for `A`, which  prematurely resolves another
-          // prevailing symbol with `B` that hasn't been compiled, instead of
-          // the resulting object for `C`. Consequently, an incorrect
-          // relocation is generated for the prevailing symbol.
           assert(isa<BitcodeFile>(file) && "Bitcode file is expected.");
           std::string message =
               "The pending prevailing symbol(" + name.str() +
@@ -175,13 +528,6 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
               toString(file);
           error(message);
         } else if (!objFile->builtFromBitcode) {
-          // Ideally, this should be an object file compiled from a bitcode
-          // file. However, this might not hold true if a LC linker option is
-          // used. In case LTO internalizes a prevailing hidden weak symbol,
-          // there's a situation where an unresolved prevailing symbol might be
-          // linked with the corresponding one from a native library, which is
-          // loaded later after LTO. Although this could potentially result in
-          // an ODR violation, we choose to permit this scenario as a warning.
           std::string message = "The pending prevailing symbol(" + name.str() +
                                 ") in the bitcode file(" +
                                 toString(undef->getFile()) +
@@ -190,17 +536,12 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
                                 toString(file);
           warn(message);
         } else {
-          // Preserve the original bitcode file name (instead of using the
-          // object file name).
           file = undef->getFile();
         }
       }
     }
-    // Defined symbols take priority over other types of symbols, so in case
-    // of a name conflict, we fall through to the replaceSymbol() call below.
   }
 
-  // With -flat_namespace, all extern symbols in dylibs are interposable.
   bool interposable = ((config->namespaceKind == NamespaceKind::flat &&
                         config->outputType != MachO::MH_EXECUTE) ||
                        config->interposable) &&
@@ -254,8 +595,6 @@ Symbol *SymbolTable::addCommon(CachedHashStringRef name, InputFile *file,
     } else if (isa<Defined>(s)) {
       return s;
     }
-    // Common symbols take priority over all non-Defined symbols, so in case of
-    // a name conflict, we fall through to the replaceSymbol() call below.
   }
 
   replaceSymbol<CommonSymbol>(s, name.val(), file, size, align,
@@ -431,6 +770,20 @@ MapVector<const Undefined *, UndefinedDiag> undefs;
 } // namespace
 
 void macho::reportPendingDuplicateSymbols() {
+  symtab->reportDuplicateSymbols();
+}
+
+void SymbolTable::reportDuplicateSymbols() {
+  std::vector<DuplicateSymbolDiag> dupSymDiags;
+  for (Shard &shard : shards) {
+    dupSymDiags.insert(dupSymDiags.end(), shard.dupSymDiags.begin(),
+                       shard.dupSymDiags.end());
+    shard.dupSymDiags.clear();
+  }
+  llvm::sort(dupSymDiags,
+             [](const DuplicateSymbolDiag &a, const DuplicateSymbolDiag &b) {
+               return a.key < b.key;
+             });
   for (const auto &duplicate : dupSymDiags) {
     if (!config->deadStripDuplicates || duplicate.sym->isLive()) {
       StringRef name = duplicate.sym->getName();
