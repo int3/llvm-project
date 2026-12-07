@@ -15,6 +15,7 @@
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Object/Archive.h"
+#include <array>
 
 namespace lld::macho {
 
@@ -84,14 +85,74 @@ public:
   Symbol *find(llvm::CachedHashStringRef name);
   Symbol *find(StringRef name) { return find(llvm::CachedHashStringRef(name)); }
 
+  using EventKey = uint64_t;
+  static EventKey makeEventKey(uint32_t batch, uint32_t file, uint32_t event) {
+    return (EventKey(batch) << 48) | (EventKey(file) << 24) | event;
+  }
+  void beginBatch() { ++batch; }
+  void endBatch(bool sortByKey = true);
+  void beginParallelReplay();
+  void finishParallelReplay();
+  void setCurrentEvent(size_t shard, EventKey key);
+  uint32_t currentBatch() const { return batch; }
+
+  static constexpr unsigned shardBits = 6;
+  static constexpr size_t numShards = 1 << shardBits;
+  void initSharding(bool enable) { shardMask = enable ? (numShards - 1) : 0; }
+  size_t shardIndex(llvm::CachedHashStringRef name) const {
+    return (name.hash() >> (32 - shardBits)) & shardMask;
+  }
+
+  struct Transplant {
+    EventKey key;
+    InputSection *fromIsec;
+    Symbol *targetSym;
+    Defined *skip;
+    uint64_t fromOff;
+  };
+  std::vector<Transplant> takeTransplants();
+  static void applyTransplant(const Transplant &t);
+
+  void reportDuplicateSymbols();
+
+  struct DuplicateSymbolDiag {
+    EventKey key;
+    const InputFile *file1;
+    const InputSection *isec1;
+    uint64_t value1;
+    const InputFile *file2;
+    const InputSection *isec2;
+    uint64_t value2;
+    const Symbol *sym;
+  };
+
 private:
   std::pair<Symbol *, bool> insert(llvm::CachedHashStringRef name,
                                    const InputFile *);
   std::pair<Symbol *, bool> insert(StringRef name, const InputFile *file) {
     return insert(llvm::CachedHashStringRef(name), file);
   }
-  llvm::DenseMap<llvm::CachedHashStringRef, int> symMap;
+  struct Shard {
+    llvm::DenseMap<llvm::CachedHashStringRef, Symbol *> map;
+    EventKey currentEvent = 0;
+    std::vector<Transplant> transplants;
+    std::vector<std::pair<EventKey, Symbol *>> pending;
+    std::vector<DuplicateSymbolDiag> dupSymDiags;
+  };
+  void transplantSymbols(Shard &shard, InputSection *fromIsec,
+                         Symbol *targetSym, Defined *skip, uint64_t fromOff);
+  EventKey nextKey(Shard &shard);
+  std::array<Shard, numShards> shards;
+  Shard &shardFor(llvm::CachedHashStringRef name) {
+    return shards[shardIndex(name)];
+  }
+
+  size_t shardMask = numShards - 1;
+  uint32_t batch = 0;
+  uint32_t driverCounter = 0;
+  bool parallelReplay = false;
   std::vector<Symbol *> symVector;
+  std::vector<EventKey> symVectorKeys;
 };
 
 void reportPendingUndefinedSymbols();
