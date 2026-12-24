@@ -27,7 +27,7 @@ using namespace llvm::support;
 using namespace lld;
 using namespace lld::macho;
 
-static_assert(sizeof(void *) != 8 || sizeof(ConcatInputSection) == 104,
+static_assert(sizeof(void *) != 8 || sizeof(ConcatInputSection) == 96,
               "Try to minimize ConcatInputSection's size, we create many "
               "instances of it");
 
@@ -94,10 +94,6 @@ void lld::macho::addInputSection(InputSection *inputSection) {
 
 uint64_t InputSection::getFileSize() const {
   return isZeroFill(getFlags()) ? 0 : getSize();
-}
-
-uint64_t InputSection::getVA(uint64_t off) const {
-  return parent->addr + getOffset(off);
 }
 
 uint64_t macho::resolveSymbolOffsetVA(const Symbol *sym, uint8_t type,

@@ -8,6 +8,7 @@
 
 #include "Symbols.h"
 #include "InputFiles.h"
+#include "InputSection.h"
 #include "SyntheticSections.h"
 #include "llvm/Demangle/Demangle.h"
 
@@ -111,16 +112,6 @@ uint64_t Defined::getVA() const {
 ObjFile *Defined::getObjectFile() const {
   return originalIsec ? dyn_cast_or_null<ObjFile>(originalIsec->getFile())
                       : nullptr;
-}
-
-// Get the canonical InputSection of the symbol.
-InputSection *Defined::isec() const {
-  return originalIsec ? originalIsec->canonical() : nullptr;
-}
-
-// Get the canonical unwind entry of the symbol.
-ConcatInputSection *Defined::unwindEntry() const {
-  return originalUnwindEntry ? originalUnwindEntry->canonical() : nullptr;
 }
 
 uint64_t DylibSymbol::getVA() const {

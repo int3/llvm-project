@@ -1110,7 +1110,7 @@ static void orderObjCStubsByCallerPriority(
   for (const ConcatInputSection *isec : inputSections) {
     if (!isCodeSection(*isec))
       continue;
-    const auto *priorityIsec = cast<ConcatInputSection>(isec->canonical());
+    const ConcatInputSection *priorityIsec = isec->canonical();
     if (priorityIsec->shouldOmitFromOutput())
       continue;
     auto prio = priorities.find(priorityIsec);

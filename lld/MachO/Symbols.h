@@ -139,11 +139,11 @@ public:
   // from `getFile()` if the symbol originated from a bitcode file.
   ObjFile *getObjectFile() const;
 
-  // Get the canonical InputSection of the symbol.
-  InputSection *isec() const;
+  // Get the canonical InputSection of the symbol. Defined in InputSection.h.
+  inline InputSection *isec() const;
 
-  // Get the canonical unwind entry of the symbol.
-  ConcatInputSection *unwindEntry() const;
+  // Get the canonical unwind entry of the symbol. Defined in InputSection.h.
+  inline ConcatInputSection *unwindEntry() const;
 
   static bool classof(const Symbol *s) { return s->kind() == DefinedKind; }
 
