@@ -10,6 +10,7 @@
 #define LLD_MACHO_INPUT_SECTION_H
 
 #include "Config.h"
+#include "OutputSection.h"
 #include "Relocations.h"
 #include "Symbols.h"
 
@@ -26,9 +27,7 @@
 
 namespace lld {
 namespace macho {
-
 class InputFile;
-class OutputSection;
 
 class InputSection {
 public:
@@ -39,9 +38,8 @@ public:
   };
 
   Kind kind() const { return sectionKind; }
-  virtual ~InputSection() = default;
-  virtual uint64_t getSize() const { return data.size(); }
-  virtual bool empty() const { return data.empty(); }
+  uint64_t getSize() const { return data.size(); }
+  bool empty() const { return data.empty(); }
   InputFile *getFile() const { return section.file; }
   StringRef getName() const { return section.name; }
   StringRef getSegName() const { return section.segname; }
@@ -49,9 +47,9 @@ public:
   uint64_t getFileSize() const;
   // Translates \p off -- an offset relative to this InputSection -- into an
   // offset from the beginning of its parent OutputSection.
-  virtual uint64_t getOffset(uint64_t off) const = 0;
+  inline uint64_t getOffset(uint64_t off) const;
   // The offset from the beginning of the file.
-  uint64_t getVA(uint64_t off) const;
+  inline uint64_t getVA(uint64_t off) const;
   // Return a user-friendly string for use in diagnostics.
   // Format: /path/to/object.o:(symbol _func+0x123)
   std::string getLocation(uint64_t off) const;
@@ -65,10 +63,10 @@ public:
   const Relocation *getRelocAt(uint32_t off) const;
   // Whether the data at \p off in this InputSection is live. isLive() and
   // markLive() are safe to call from several threads at once.
-  virtual bool isLive(uint64_t off) const = 0;
-  virtual void markLive(uint64_t off) = 0;
-  virtual InputSection *canonical() { return this; }
-  virtual const InputSection *canonical() const { return this; }
+  inline bool isLive(uint64_t off) const;
+  inline void markLive(uint64_t off);
+  inline InputSection *canonical();
+  inline const InputSection *canonical() const;
 
 protected:
   InputSection(Kind kind, const Section &section, ArrayRef<uint8_t> data,
@@ -80,6 +78,10 @@ protected:
       : sectionKind(rhs.sectionKind), keepUnique(false), hasAltEntry(false),
         isCold(rhs.isCold), align(rhs.align), data(rhs.data),
         section(rhs.section) {}
+
+  // InputSections are allocated in per-concrete-type SpecificBumpPtrAllocators
+  // and never destroyed through a base pointer.
+  ~InputSection() = default;
 
   Kind sectionKind;
 
@@ -128,13 +130,13 @@ public:
                      uint32_t align = 1)
       : InputSection(ConcatKind, section, data, align) {}
 
-  uint64_t getOffset(uint64_t off) const override { return outSecOff + off; }
-  uint64_t getVA() const { return InputSection::getVA(0); }
+  uint64_t getOffset(uint64_t off) const { return outSecOff + off; }
+  uint64_t getVA() const { return parent->addr + outSecOff; }
   // ConcatInputSections are entirely live or dead, so the offset is irrelevant.
-  bool isLive(uint64_t off) const override {
+  bool isLive(uint64_t off) const {
     return utils::atomicRef(live).load(std::memory_order_relaxed);
   }
-  void markLive(uint64_t off) override {
+  void markLive(uint64_t off) {
     utils::atomicRef(live).store(true, std::memory_order_relaxed);
   }
   bool isCoalescedWeak() const { return wasCoalesced && symbols.empty(); }
@@ -143,10 +145,8 @@ public:
 
   void foldIdentical(ConcatInputSection *redundant,
                      Symbol::ICFFoldKind foldKind = Symbol::ICFFoldKind::Body);
-  ConcatInputSection *canonical() override {
-    return replacement ? replacement : this;
-  }
-  const InputSection *canonical() const override {
+  ConcatInputSection *canonical() { return replacement ? replacement : this; }
+  const ConcatInputSection *canonical() const {
     return replacement ? replacement : this;
   }
 
@@ -247,11 +247,9 @@ public:
       : InputSection(CStringLiteralKind, section, data, align),
         deduplicateLiterals(dedupLiterals) {}
 
-  uint64_t getOffset(uint64_t off) const override;
-  bool isLive(uint64_t off) const override {
-    return getStringPiece(off).isLive();
-  }
-  void markLive(uint64_t off) override { getStringPiece(off).markLive(); }
+  uint64_t getOffset(uint64_t off) const;
+  bool isLive(uint64_t off) const { return getStringPiece(off).isLive(); }
+  void markLive(uint64_t off) { getStringPiece(off).markLive(); }
   // Find the StringPiece that contains this offset.
   StringPiece &getStringPiece(uint64_t off);
   const StringPiece &getStringPiece(uint64_t off) const;
@@ -295,11 +293,11 @@ class WordLiteralInputSection final : public InputSection {
 public:
   WordLiteralInputSection(const Section &section, ArrayRef<uint8_t> data,
                           uint32_t align);
-  uint64_t getOffset(uint64_t off) const override;
-  bool isLive(uint64_t off) const override {
+  uint64_t getOffset(uint64_t off) const;
+  bool isLive(uint64_t off) const {
     return live[off >> power2LiteralSize].load(std::memory_order_relaxed);
   }
-  void markLive(uint64_t off) override {
+  void markLive(uint64_t off) {
     live[off >> power2LiteralSize].store(true, std::memory_order_relaxed);
   }
 
@@ -312,6 +310,69 @@ private:
   // The liveness of data[off] is tracked by live[off >> power2LiteralSize].
   std::unique_ptr<std::atomic<bool>[]> live;
 };
+
+inline uint64_t InputSection::getOffset(uint64_t off) const {
+  switch (sectionKind) {
+  case ConcatKind:
+    return static_cast<const ConcatInputSection *>(this)->getOffset(off);
+  case CStringLiteralKind:
+    return static_cast<const CStringInputSection *>(this)->getOffset(off);
+  case WordLiteralKind:
+    return static_cast<const WordLiteralInputSection *>(this)->getOffset(off);
+  }
+  llvm_unreachable("unexpected input section kind");
+}
+
+inline uint64_t InputSection::getVA(uint64_t off) const {
+  return parent->addr + getOffset(off);
+}
+
+inline bool InputSection::isLive(uint64_t off) const {
+  switch (sectionKind) {
+  case ConcatKind:
+    return static_cast<const ConcatInputSection *>(this)->isLive(off);
+  case CStringLiteralKind:
+    return static_cast<const CStringInputSection *>(this)->isLive(off);
+  case WordLiteralKind:
+    return static_cast<const WordLiteralInputSection *>(this)->isLive(off);
+  }
+  llvm_unreachable("unexpected input section kind");
+}
+
+inline void InputSection::markLive(uint64_t off) {
+  switch (sectionKind) {
+  case ConcatKind:
+    static_cast<ConcatInputSection *>(this)->markLive(off);
+    return;
+  case CStringLiteralKind:
+    static_cast<CStringInputSection *>(this)->markLive(off);
+    return;
+  case WordLiteralKind:
+    static_cast<WordLiteralInputSection *>(this)->markLive(off);
+    return;
+  }
+  llvm_unreachable("unexpected input section kind");
+}
+
+inline InputSection *InputSection::canonical() {
+  if (auto *isec = dyn_cast<ConcatInputSection>(this))
+    return isec->canonical();
+  return this;
+}
+
+inline const InputSection *InputSection::canonical() const {
+  if (auto *isec = dyn_cast<ConcatInputSection>(this))
+    return isec->canonical();
+  return this;
+}
+
+inline InputSection *Defined::isec() const {
+  return originalIsec ? originalIsec->canonical() : nullptr;
+}
+
+inline ConcatInputSection *Defined::unwindEntry() const {
+  return originalUnwindEntry ? originalUnwindEntry->canonical() : nullptr;
+}
 
 inline uint8_t sectionType(uint32_t flags) {
   return flags & llvm::MachO::SECTION_TYPE;
